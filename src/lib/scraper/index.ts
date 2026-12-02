@@ -3,7 +3,10 @@
 
 import crypto from "crypto";
 import { prisma } from "@/lib/prisma";
-import type { ScrapeSource, ScrapeRun } from "@/generated/prisma";
+import type { Prisma, ScrapeSource, ScrapeRun } from "@/generated/prisma";
+import type { OpportunityCategory } from "@/types";
+import { campusToday, parseIsoDate, toIsoDate } from "@/lib/dates";
+import { opportunityDedupeKey, urlVariants } from "@/lib/dedupe";
 import { ensureScrapeSource } from "./scrape-sources";
 
 function isUniqueConstraintViolation(err: unknown): boolean {
@@ -117,15 +120,30 @@ export async function updateContentHash(
   });
 }
 
-/** Records that the page was checked but content had not changed. */
+/**
+ * Records that the page was checked but content had not changed.
+ * Unchanged content means every row from this source is still listed, so their
+ * lastSeenAt is refreshed — otherwise stale-row cleanup would wrongly remove them.
+ */
 export async function recordNoChange(sourceId: string): Promise<void> {
-  await prisma.scrapeSource.update({
+  const now = new Date();
+  const source = await prisma.scrapeSource.update({
     where: { id: sourceId },
     data: {
-      lastCheckedAt: new Date(),
+      lastCheckedAt: now,
       consecutiveEmptyRuns: { increment: 1 },
     },
+    select: { sourceKey: true },
   });
+  await prisma.opportunity.updateMany({
+    where: { source: opportunitySourceFor(source.sourceKey) },
+    data: { lastSeenAt: now },
+  });
+}
+
+/** ScrapeSource.sourceKey ("workday") → Opportunity.source ("scrape_workday"). */
+export function opportunitySourceFor(sourceKey: string): string {
+  return `scrape_${sourceKey}`;
 }
 
 export interface RunResult {
@@ -168,80 +186,60 @@ export interface ExtractedOpportunity {
   citizenshipReq: string | null;
   levels: string | null;
   tags: string[];
+  /** Defaults to "Off-campus summer research program". */
+  category?: OpportunityCategory;
 }
 
+export type InsertResult = "added" | "updated" | "skipped";
+
 /**
- * Attempts to insert one opportunity.
- * Returns 'added' or 'skipped' (already exists — same source/sourceId pair or same URL from any source).
+ * Upserts one scraped opportunity.
  *
- * Race-safe: uses try/catch on the DB unique constraint (P2002) instead of
- * a read-then-write check, so concurrent runs can't both "see null" and both insert.
+ *  - "added":   new row created
+ *  - "updated": existing row (same source + sourceId) had fields refreshed
+ *  - "skipped": nothing to change, expired, invalid, or a duplicate of a row
+ *               from another source (same apply URL or same title+institution)
  *
- * Cross-source dedup: if the same applicationUrl is already stored under a
- * different source, we skip rather than create a visible duplicate for users.
+ * Every row we see gets lastSeenAt = now, which drives stale-row cleanup.
+ * Inserts are race-safe: the DB unique constraint (P2002) is the final arbiter.
  */
 export async function insertOpportunity(
   data: ExtractedOpportunity,
   source: string,
   sourceId: string,
   sourceUrl?: string
-): Promise<"added" | "updated" | "skipped"> {
-  // Required fields guard
-  if (!data.title?.trim() || !data.institution?.trim()) {
+): Promise<InsertResult> {
+  const title = data.title?.trim();
+  const institution = data.institution?.trim();
+  if (!title || !institution) {
     console.warn(
       `[scraper] Skipping ${source}/${sourceId}: missing required field (title="${data.title}", institution="${data.institution}")`
     );
     return "skipped";
   }
 
-  if (data.deadline) {
-    const today = new Date();
-    today.setUTCHours(0, 0, 0, 0);
-    const deadline = new Date(data.deadline);
-    if (!Number.isNaN(deadline.getTime()) && deadline < today) {
-      console.log(
-        `[scraper] Skipping ${source}/${sourceId}: deadline already passed (${data.deadline})`
-      );
-      return "skipped";
-    }
+  const deadline = parseIsoDate(data.deadline);
+  if (deadline && deadline < campusToday()) {
+    return "skipped"; // already closed — maintenance removes any stored copy
   }
 
-  // ── Cross-source URL dedup ───────────────────────────────────────────────
-  if (data.applicationUrl) {
-    const byUrl = await prisma.opportunity.findFirst({
-      where: {
-        applicationUrl: data.applicationUrl,
-        NOT: { source },
-      },
-      select: { id: true, source: true, sourceId: true },
-    });
-    if (byUrl) {
-      console.log(
-        `[scraper] Cross-source dup skipped: ${source}/${sourceId} matches ${byUrl.source}/${byUrl.sourceId} via URL`
-      );
-      return "skipped";
-    }
-  }
+  const now = new Date();
+  const dedupeKey = opportunityDedupeKey(title, institution);
+  const category = data.category ?? "Off-campus summer research program";
 
   const existing = await prisma.opportunity.findUnique({
     where: { source_sourceId: { source, sourceId } },
   });
 
   if (existing) {
-    const updates: {
-      deadline?: Date;
-      summary?: string;
-      applicationUrl?: string | null;
-      tags?: string[];
-    } = {};
+    const updates: Prisma.OpportunityUpdateInput = {};
 
-    if (data.deadline) {
-      const existingDate = existing.deadline?.toISOString().slice(0, 10) ?? null;
-      if (existingDate !== data.deadline) {
-        updates.deadline = new Date(data.deadline);
-      }
+    if (deadline && toIsoDate(existing.deadline) !== toIsoDate(deadline)) {
+      updates.deadline = deadline;
     }
-
+    if (title !== existing.title) {
+      updates.title = title;
+    }
     if (
       data.summary &&
       data.summary.length > (existing.summary?.length ?? 0) &&
@@ -249,23 +247,36 @@ export async function insertOpportunity(
     ) {
       updates.summary = data.summary;
     }
-
     if (data.applicationUrl && !existing.applicationUrl) {
       updates.applicationUrl = data.applicationUrl;
     }
-
-    if (Object.keys(updates).length > 0) {
-      await prisma.opportunity.update({
-        where: { id: existing.id },
-        data: updates,
-      });
-      return "updated";
+    if (data.category && existing.category !== data.category) {
+      updates.category = data.category;
+    }
+    if (existing.dedupeKey !== dedupeKey) {
+      updates.dedupeKey = dedupeKey;
     }
 
+    const changed = Object.keys(updates).length > 0;
+    await prisma.opportunity.update({
+      where: { id: existing.id },
+      data: { ...updates, lastSeenAt: now },
+    });
+    return changed ? "updated" : "skipped";
+  }
+
+  const duplicate = await findDuplicate({
+    source,
+    dedupeKey,
+    applicationUrl: data.applicationUrl,
+  });
+  if (duplicate) {
+    console.log(
+      `[scraper] Duplicate skipped: ${source}/${sourceId} matches ${duplicate.source}/${duplicate.sourceId ?? duplicate.id}`
+    );
     return "skipped";
   }
 
-  // ── Insert (race-safe) ───────────────────────────────────────────────────
   const extraTags: string[] = [];
   if (data.citizenshipReq) extraTags.push(data.citizenshipReq);
   if (data.levels) extraTags.push(data.levels);
@@ -273,17 +284,19 @@ export async function insertOpportunity(
   try {
     await prisma.opportunity.create({
       data: {
-        title: data.title,
-        institution: data.institution,
+        title,
+        institution,
         summary: data.summary,
-        category: "Off-campus summer research program",
-        deadline: data.deadline ? new Date(data.deadline) : null,
+        category,
+        deadline,
         applicationUrl: data.applicationUrl ?? null,
         contactEmail: data.contactEmail ?? null,
-        tags: [...data.tags, ...extraTags].filter(Boolean),
+        tags: Array.from(new Set([...data.tags, ...extraTags].filter(Boolean))),
         source,
         sourceId,
         sourceUrl: sourceUrl ?? null,
+        dedupeKey,
+        lastSeenAt: now,
         status: "active",
       },
     });
@@ -292,4 +305,43 @@ export async function insertOpportunity(
     if (isUniqueConstraintViolation(err)) return "skipped";
     throw err;
   }
+}
+
+/**
+ * Finds a stored row that is the same opportunity under another identity:
+ *  - same apply URL (any spelling) from a different source, or
+ *  - same title + institution.
+ * Workday is exempt from same-source title matching: a university can post
+ * several openings with the same title ("Custodian") that are distinct jobs.
+ */
+export async function findDuplicate(input: {
+  source: string;
+  dedupeKey: string;
+  applicationUrl: string | null;
+  excludeId?: string;
+  /** Also match the same apply URL within the same source (admin entries). */
+  includeSameSourceUrl?: boolean;
+}) {
+  const urls = urlVariants(input.applicationUrl);
+  const titleMatch: Prisma.OpportunityWhereInput =
+    input.source === "scrape_workday"
+      ? { dedupeKey: input.dedupeKey, NOT: { source: input.source } }
+      : { dedupeKey: input.dedupeKey };
+
+  return prisma.opportunity.findFirst({
+    where: {
+      ...(input.excludeId ? { NOT: { id: input.excludeId } } : {}),
+      OR: [
+        titleMatch,
+        ...(urls.length > 0
+          ? [
+              input.includeSameSourceUrl
+                ? { applicationUrl: { in: urls } }
+                : { applicationUrl: { in: urls }, NOT: { source: input.source } },
+            ]
+          : []),
+      ],
+    },
+    select: { id: true, source: true, sourceId: true, title: true },
+  });
 }

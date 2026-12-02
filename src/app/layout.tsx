@@ -4,6 +4,7 @@ import type { Metadata } from "next";
 import Image from "next/image";
 import { Bebas_Neue, Archivo, Open_Sans } from "next/font/google";
 import AIAssistant from "@/components/AIAssistant";
+import AnalyticsTracker from "@/components/AnalyticsTracker";
 import "./globals.css";
 
 // ── Google Fonts ────────────────────────────────────────────────────────────
@@ -273,6 +274,7 @@ export default function RootLayout({
             AI ASSISTANT — floating widget, rendered client-side
         ══════════════════════════════════════════════════════ */}
         <AIAssistant />
+        <AnalyticsTracker />
 
         {/* ══════════════════════════════════════════════════════
             FOOTER

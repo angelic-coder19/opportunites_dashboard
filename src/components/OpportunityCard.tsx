@@ -3,7 +3,11 @@
 
 import Link from "next/link";
 import { Opportunity } from "@/types";
-import { opportunityPublicPath, opportunityPublicUrl } from "@/lib/opportunity-url";
+import {
+  opportunityApplyPath,
+  opportunityPublicPath,
+  opportunityPublicUrl,
+} from "@/lib/opportunity-url";
 import { buildShareText } from "@/lib/share";
 import { formatDate, isActive } from "@/lib/utils";
 import CountdownBadge from "./CountdownBadge";
@@ -160,26 +164,25 @@ export default function OpportunityCard({ opportunity }: OpportunityCardProps) {
           </div>
         )}
 
-        {/* CTA */}
+        {/* CTA — apply clicks go through /apply/:id so they are counted */}
         <div className="mt-auto pt-1 flex gap-2">
-          <a
-            href={applicationUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-disabled={!active}
-            tabIndex={active ? 0 : -1}
-            className={`font-heading flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold tracking-wide transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2
-              ${active
-                ? "bg-[#efa522] text-black hover:bg-[#d4901e] focus:ring-[#efa522] cursor-pointer"
-                : "bg-gray-200 text-gray-400 cursor-not-allowed pointer-events-none"
-              }`}
-          >
-            {active ? (
-              <>Apply Now <ExternalLink className="h-4 w-4" /></>
-            ) : (
-              "Closed"
-            )}
-          </a>
+          {active && applicationUrl ? (
+            <a
+              href={opportunityApplyPath(id)}
+              target="_blank"
+              rel="noopener"
+              className="font-heading flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold tracking-wide transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 bg-[#efa522] text-black hover:bg-[#d4901e] focus:ring-[#efa522] cursor-pointer"
+            >
+              Apply Now <ExternalLink className="h-4 w-4" />
+            </a>
+          ) : (
+            <span
+              aria-disabled="true"
+              className="font-heading flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold tracking-wide bg-gray-200 text-gray-400 cursor-not-allowed"
+            >
+              {active ? "See details to apply" : "Closed"}
+            </span>
+          )}
           <Link
             href={detailPath}
             className="font-heading flex items-center justify-center rounded-xl border border-gray-200 px-3 py-2.5 text-xs text-gray-500 hover:border-[#efa522] hover:text-[#efa522] transition-colors"

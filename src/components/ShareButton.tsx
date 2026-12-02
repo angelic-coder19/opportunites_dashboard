@@ -11,6 +11,7 @@ import {
   Check,
   X,
 } from "lucide-react";
+import { trackEvent } from "./AnalyticsTracker";
 
 interface ShareButtonProps {
   url: string;
@@ -101,11 +102,21 @@ export default function ShareButton({
     return () => document.removeEventListener("mousedown", handler);
   }, [open]);
 
+  /** Attribute the share to the opportunity being shared, not the current page. */
+  function trackShare() {
+    try {
+      trackEvent("share", new URL(url, location.origin).pathname);
+    } catch {
+      // ignore
+    }
+  }
+
   async function handleClick() {
     // Prefer native Web Share API (shows native sheet on mobile)
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
         await navigator.share({ title, text: shareText, url });
+        trackShare();
         return;
       } catch {
         // User cancelled or API unavailable — fall through to dropdown
@@ -116,6 +127,7 @@ export default function ShareButton({
 
   async function copyLink() {
     const clipboardText = `${shareText}\n\n${url}`;
+    trackShare();
     try {
       await navigator.clipboard.writeText(clipboardText);
     } catch {
@@ -178,7 +190,10 @@ export default function ShareButton({
               href={p.href(url, shareText)}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={() => setOpen(false)}
+              onClick={() => {
+                trackShare();
+                setOpen(false);
+              }}
               role="menuitem"
               className={`flex items-center gap-3 px-4 py-2.5 text-sm text-gray-700 transition-colors ${p.bg}`}
             >

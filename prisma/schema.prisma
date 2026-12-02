@@ -104,6 +104,16 @@ model Opportunity {
   facultyId String? @map("faculty_id") @db.Uuid
   projectId String? @map("project_id") @db.Uuid
 
+  // Optional flyer/poster shown on the detail page (absolute URL or /public path).
+  imageUrl  String?   @map("image_url")
+
+  // Normalized "title|institution" fingerprint used to block duplicates
+  // across sources. Computed in src/lib/dedupe.ts — never hand-edited.
+  dedupeKey  String?   @map("dedupe_key")
+  // Last time a scraper saw this row in its source. Rows a source stops
+  // listing are removed by maintenance (src/lib/purge-opportunities.ts).
+  lastSeenAt DateTime? @map("last_seen_at")
+
   // status validated by Zod: 'active' | 'draft' | 'archived'
   status     String  @default("active")
   isFeatured Boolean @default(false) @map("is_featured")
@@ -113,6 +123,7 @@ model Opportunity {
 
   faculty Faculty? @relation(fields: [facultyId], references: [id])
   project Project? @relation(fields: [projectId], references: [id])
+  events  AnalyticsEvent[]
 
   // Compound unique prevents duplicate scrape entries.
   // NULL sourceId values (manual entries) are excluded by PostgreSQL's null
@@ -123,6 +134,7 @@ model Opportunity {
   @@index([category])
   @@index([status])
   @@index([source])
+  @@index([dedupeKey])
   @@map("opportunities")
 }
 
@@ -173,4 +185,31 @@ model ScrapeRun {
   source ScrapeSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
 
   @@map("scrape_runs")
+}
+
+// ─────────────────────────────────────────────────────────────
+// ANALYTICS — anonymous, first-party. No IPs or personal data are stored;
+// visitorId is a random id kept in a first-party cookie.
+// ─────────────────────────────────────────────────────────────
+
+model AnalyticsEvent {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  // type: 'page_view' | 'apply_click' | 'share'  (see src/lib/analytics.ts)
+  type          String
+  path          String?
+  visitorId     String?  @map("visitor_id")
+  opportunityId String?  @map("opportunity_id") @db.Uuid
+  // Snapshot so reports stay readable after the opportunity expires and is deleted.
+  opportunityTitle String? @map("opportunity_title")
+  referrer      String?
+  // device: 'mobile' | 'tablet' | 'desktop'
+  device        String?
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  opportunity Opportunity? @relation(fields: [opportunityId], references: [id], onDelete: SetNull)
+
+  @@index([type, createdAt])
+  @@index([opportunityId])
+  @@index([createdAt])
+  @@map("analytics_events")
 }

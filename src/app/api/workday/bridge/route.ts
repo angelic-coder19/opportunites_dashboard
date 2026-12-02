@@ -1,71 +1,56 @@
-// Public bridge endpoint — receives jobs from a browser script on wd5.myworkday.com.
-// Protected by a one-time code from /api/admin/workday/bridge-code.
+// POST /api/workday/bridge
+// Public endpoint called by the console script running on wd5.myworkday.com.
+// Authorized by the short-lived sync code from /api/admin/workday/bridge-code.
+// Jobs arrive in chunks; the final chunk closes the import (see workday.ts).
 
 import { NextRequest, NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
+import { ConcurrentRunError } from "@/lib/scraper";
 import {
-  consumeWorkdayBridgeCode,
-  importWorkdayJobs,
-  markWorkdayBridgeConnected,
+  WorkdayAuthError,
+  WorkdayImportError,
+  ingestWorkdayBridgeChunk,
 } from "@/lib/scraper/workday";
+import { WorkdayChunkSchema } from "@/lib/validation/workday";
 
-const CORS_ORIGIN = "https://wd5.myworkday.com";
+export const maxDuration = 300;
 
-function corsHeaders(): Record<string, string> {
-  return {
-    "Access-Control-Allow-Origin": CORS_ORIGIN,
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    "Access-Control-Max-Age": "86400",
-  };
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "https://wd5.myworkday.com",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "86400",
+  Vary: "Origin",
+};
+
+function reply(body: Record<string, unknown>, status = 200) {
+  return NextResponse.json(body, { status, headers: CORS_HEADERS });
 }
 
 export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: corsHeaders() });
+  return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
 }
 
 export async function POST(req: NextRequest) {
   const auth = req.headers.get("authorization") ?? "";
   const code = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!code) {
-    return NextResponse.json(
-      { ok: false, message: "Missing bridge code." },
-      { status: 401, headers: corsHeaders() }
-    );
-  }
+  if (!code) return reply({ ok: false, message: "Missing sync code." }, 401);
 
-  const valid = await consumeWorkdayBridgeCode(code);
-  if (!valid) {
-    return NextResponse.json(
-      { ok: false, message: "Invalid or expired bridge code. Generate a new one in Admin → Scrapers." },
-      { status: 401, headers: corsHeaders() }
-    );
-  }
-
-  const body = await req.json().catch(() => ({}));
-  const jobs = Array.isArray(body.jobs) ? body.jobs : [];
-  if (jobs.length === 0) {
-    return NextResponse.json(
-      { ok: false, message: "No jobs received from Workday." },
-      { status: 400, headers: corsHeaders() }
-    );
+  const parsed = WorkdayChunkSchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return reply({ ok: false, message: "Malformed upload from the sync script." }, 400);
   }
 
   try {
-    const result = await importWorkdayJobs(jobs);
-    await markWorkdayBridgeConnected();
-    return NextResponse.json(
-      {
-        ok: true,
-        message: `Imported ${result.added} UAPB jobs (${result.filtered} non-UAPB filtered, ${result.skipped} skipped).`,
-        ...result,
-      },
-      { headers: corsHeaders() }
-    );
+    const { jobs, final, complete } = parsed.data;
+    const result = await ingestWorkdayBridgeChunk(code, { jobs, final, complete });
+    if (result.finished) revalidatePath("/");
+    return reply({ ok: true, ...result });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json(
-      { ok: false, message },
-      { status: 500, headers: corsHeaders() }
-    );
+    if (error instanceof WorkdayAuthError) return reply({ ok: false, message: error.message }, 401);
+    if (error instanceof ConcurrentRunError) return reply({ ok: false, message: error.message }, 409);
+    if (error instanceof WorkdayImportError) return reply({ ok: false, message: error.message }, 409);
+    console.error("[workday/bridge]", error);
+    return reply({ ok: false, message: "Import failed on the server. Check the logs and try again." }, 500);
   }
 }

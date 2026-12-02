@@ -26,6 +26,7 @@ interface FormState {
   deadline: string; // YYYY-MM-DD
   datePosted: string;
   applicationUrl: string;
+  imageUrl: string;
   contactEmail: string;
   contactPhone: string;
   tagsRaw: string; // comma-separated
@@ -49,6 +50,7 @@ function initialState(initial?: AdminOpportunity): FormState {
     deadline: isoDate(initial?.deadline ?? null),
     datePosted: isoDate(initial?.datePosted ?? null),
     applicationUrl: initial?.applicationUrl ?? "",
+    imageUrl: initial?.imageUrl ?? "",
     contactEmail: initial?.contactEmail ?? "",
     contactPhone: initial?.contactPhone ?? "",
     tagsRaw: initial?.tags?.join(", ") ?? "",
@@ -94,6 +96,7 @@ export default function OpportunityForm({ mode, initialValues }: Props) {
       deadline: state.deadline || null,
       datePosted: state.datePosted || null,
       applicationUrl: state.applicationUrl.trim() || null,
+      imageUrl: state.imageUrl.trim() || null,
       contactEmail: state.contactEmail.trim() || null,
       contactPhone: state.contactPhone.trim() || null,
       tags: tagsFromRaw(state.tagsRaw),
@@ -301,6 +304,22 @@ export default function OpportunityForm({ mode, initialValues }: Props) {
         {errors.applicationUrl && (
           <span className="text-[11px] normal-case tracking-normal text-red-600">
             {errors.applicationUrl}
+          </span>
+        )}
+      </label>
+
+      <label className={labelClass}>
+        Flyer image URL (optional)
+        <input
+          type="text"
+          className={inputClass}
+          placeholder="https://… or /images/opportunities/flyer.jpg"
+          value={state.imageUrl}
+          onChange={(e) => set("imageUrl", e.target.value)}
+        />
+        {errors.imageUrl && (
+          <span className="text-[11px] normal-case tracking-normal text-red-600">
+            {errors.imageUrl}
           </span>
         )}
       </label>
