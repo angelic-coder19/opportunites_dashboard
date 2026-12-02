@@ -1,19 +1,17 @@
 // src/lib/utils.ts
 
+import { daysUntil } from "@/lib/dates";
+
 /**
  * Calculates the number of days remaining until a deadline.
  * Returns null for rolling/missing deadlines so callers can render them distinctly
  * instead of getting NaN.
  */
 export function getDaysRemaining(deadline: string | null): number | null {
-  if (!deadline) return null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const deadlineDate = new Date(deadline);
-  if (Number.isNaN(deadlineDate.getTime())) return null;
-  deadlineDate.setHours(0, 0, 0, 0);
-  const diffMs = deadlineDate.getTime() - today.getTime();
-  return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+  // Compare calendar dates on the campus calendar. Parsing "YYYY-MM-DD" with
+  // new Date() and then using local hours shifts the date by a day for every
+  // US visitor, which made deadlines look a day closer than they are.
+  return daysUntil(deadline);
 }
 
 /**

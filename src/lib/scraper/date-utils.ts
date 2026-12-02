@@ -1,9 +1,10 @@
 // Shared deadline parsing for scrapers.
 
+import { campusToday } from "@/lib/dates";
+
+/** Relative deadlines ("expires in 5d") are counted from the campus calendar. */
 function startOfTodayUtc(): Date {
-  const today = new Date();
-  today.setUTCHours(0, 0, 0, 0);
-  return today;
+  return campusToday();
 }
 
 function addDaysFromToday(days: number): string {

@@ -1,30 +1,28 @@
-// POST /api/cron/purge-expired
-// Daily cleanup: removes expired and placeholder opportunities.
+// GET|POST /api/cron/purge-expired
+// Daily cleanup (Vercel Cron): expired, invalid, stale and duplicate
+// opportunities, plus old analytics events. See src/lib/purge-opportunities.ts.
 
 import { NextRequest, NextResponse } from "next/server";
-import {
-  purgeExpiredOpportunities,
-  purgeInvalidOpportunities,
-} from "@/lib/purge-opportunities";
+import { revalidatePath } from "next/cache";
+import { runOpportunityMaintenance } from "@/lib/purge-opportunities";
+import { isAuthorizedCron } from "@/lib/cron-auth";
+
+export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
-  const authHeader = req.headers.get("authorization");
-  const cronSecret = process.env.CRON_SECRET;
-
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (!isAuthorizedCron(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const [invalid, expired] = await Promise.all([
-    purgeInvalidOpportunities(),
-    purgeExpiredOpportunities(),
-  ]);
-
-  return NextResponse.json({
-    ok: true,
-    deletedInvalid: invalid,
-    deletedExpired: expired,
-  });
+  try {
+    const result = await runOpportunityMaintenance();
+    revalidatePath("/");
+    return NextResponse.json({ ok: true, ...result });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[cron/purge-expired]", message);
+    return NextResponse.json({ ok: false, error: message }, { status: 500 });
+  }
 }
 
 export async function GET(req: NextRequest) {

@@ -48,3 +48,8 @@ export function parseShortIdFromSlug(param: string): string | null {
   const match = param.match(SHORT_ID_SUFFIX_RE);
   return match?.[1]?.toLowerCase() ?? null;
 }
+
+/** Tracked apply link: logs the click, then redirects to the real application URL. */
+export function opportunityApplyPath(id: string): string {
+  return `/apply/${id}`;
+}

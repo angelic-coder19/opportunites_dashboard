@@ -40,6 +40,12 @@ export default function AdminLayout({
                 Scrapers
               </Link>
               <Link
+                href="/admin/analytics"
+                className="font-heading text-[11px] uppercase tracking-widest text-gray-600 hover:text-[#efa522]"
+              >
+                Analytics
+              </Link>
+              <Link
                 href="/"
                 target="_blank"
                 rel="noopener noreferrer"

@@ -11,6 +11,7 @@ import {
   OpportunityWriteSchema,
   PAGE_SIZE,
 } from "@/lib/validation/opportunity";
+import { checkAdminDuplicate } from "@/lib/opportunity-duplicates";
 
 export async function GET(req: NextRequest) {
   const parsed = OpportunityListQuerySchema.safeParse(
@@ -75,9 +76,13 @@ export async function POST(req: NextRequest) {
 
   // source is always 'manual' on the admin route — admins cannot impersonate a
   // scraper source (which would collide on @@unique([source, sourceId])).
+  const { dedupeKey, conflict } = await checkAdminDuplicate(parsed.data);
+  if (conflict) return conflict;
+
   const created = await prisma.opportunity.create({
     data: {
       ...parsed.data,
+      dedupeKey,
       source: "manual",
       sourceId: null,
     },

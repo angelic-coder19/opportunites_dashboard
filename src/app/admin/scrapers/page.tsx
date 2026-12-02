@@ -10,8 +10,13 @@ import {
   getAllowedColorStackEmails,
   SESSION_COOKIE_NAME,
 } from "@/lib/scraper/colorstack";
-import { getWorkdayConnectMode, getWorkdayToken, isWorkdayConnected, validateWorkdaySession } from "@/lib/scraper/workday";
-import { GenericScraperCard, ColorStackCard, WorkdayCard } from "./_components/ScraperCard";
+import {
+  getWorkdayConnectMode,
+  getWorkdaySession,
+  validateWorkdaySession,
+} from "@/lib/scraper/workday";
+import { GenericScraperCard, ColorStackCard } from "./_components/ScraperCard";
+import { WorkdayCard } from "./_components/WorkdayCard";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +24,7 @@ interface SourceSummary {
   lastRunAt: string | null;
   lastRunStatus: string | null;
   lastRunAdded: number | null;
+  lastRunError: string | null;
   totalInDb: number;
 }
 
@@ -40,6 +46,7 @@ async function getSourceSummary(
     lastRunAt: lastRun?.completedAt?.toISOString() ?? null,
     lastRunStatus: lastRun?.status ?? null,
     lastRunAdded: lastRun?.opportunitiesAdded ?? null,
+    lastRunError: lastRun?.errorMessage ?? null,
     totalInDb,
   };
 }
@@ -52,7 +59,7 @@ export default async function ScrapersPage() {
     workdaySummary,
     cookie,
     connectedEmail,
-    workdayToken,
+    workdaySession,
     workdayConnectMode,
   ] = await Promise.all([
     getSourceSummary("reufinder", "scrape_reufinder"),
@@ -61,14 +68,15 @@ export default async function ScrapersPage() {
     getSourceSummary("workday", "scrape_workday"),
     getColorStackCookie(),
     getConnectedEmail(),
-    getWorkdayToken(),
+    getWorkdaySession(),
     getWorkdayConnectMode(),
   ]);
 
-  const [csSessionCheck, wdSessionCheck, workdayConnected] = await Promise.all([
+  // Validate the full stored Workday session (cookie + headers from cURL),
+  // not just its token — token-only checks wrongly reported "expired".
+  const [csSessionCheck, wdSessionCheck] = await Promise.all([
     cookie ? validateColorStackSession(cookie) : Promise.resolve({ valid: false }),
-    workdayToken ? validateWorkdaySession(workdayToken) : Promise.resolve({ valid: false }),
-    isWorkdayConnected(),
+    workdaySession ? validateWorkdaySession(workdaySession) : Promise.resolve({ valid: false }),
   ]);
 
   return (
@@ -117,13 +125,13 @@ export default async function ScrapersPage() {
 
         <div className="lg:col-span-2">
           <WorkdayCard
-            connected={workdayConnected}
             connectMode={workdayConnectMode}
-            hasServerSession={!!workdayToken}
+            hasServerSession={!!workdaySession}
             sessionValid={wdSessionCheck.valid}
             lastRunAt={workdaySummary.lastRunAt}
             lastRunStatus={workdaySummary.lastRunStatus}
             lastRunAdded={workdaySummary.lastRunAdded}
+            lastRunError={workdaySummary.lastRunError}
             totalInDb={workdaySummary.totalInDb}
           />
         </div>
@@ -167,12 +175,10 @@ export default async function ScrapersPage() {
               <td className="py-2 pr-8">Workday Talent Marketplace</td>
               <td className="py-2 pr-8">Daily (3 AM UTC)</td>
               <td className="py-2">
-                {workdayConnected && (workdayConnectMode === "bridge" || wdSessionCheck.valid) ? (
-                  workdayConnectMode === "bridge" ? (
-                    "Browser sync (manual script)"
-                  ) : (
-                    "Automatic"
-                  )
+                {wdSessionCheck.valid ? (
+                  "Automatic"
+                ) : workdayConnectMode === "bridge" ? (
+                  "Browser sync (run script)"
                 ) : (
                   <span className="text-amber-600">Requires connection</span>
                 )}

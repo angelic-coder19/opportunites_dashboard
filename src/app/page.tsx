@@ -7,15 +7,17 @@ import type { Opportunity as DbOpportunity } from "@/generated/prisma";
 import { prisma } from "@/lib/prisma";
 import { Opportunity } from "@/types";
 import DashboardClient from "@/components/DashboardClient";
-import { runOpportunityMaintenance } from "@/lib/purge-opportunities";
+import { runMaintenanceIfDue } from "@/lib/purge-opportunities";
+import { campusToday, toIsoDate } from "@/lib/dates";
 
 export const revalidate = 60; // ISR: rebuild this page at most once per minute
 
 async function getOpportunities(): Promise<Opportunity[]> {
-  await runOpportunityMaintenance();
+  // Throttled (hourly) cleanup so expired/stale rows are deleted even if the
+  // daily cron is not configured. Never throws.
+  await runMaintenanceIfDue();
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0); // compare at day boundary (UTC midnight)
+  const today = campusToday(); // deadlines close at midnight campus time
 
   const rows = await prisma.opportunity.findMany({
     where: {
@@ -41,8 +43,8 @@ async function getOpportunities(): Promise<Opportunity[]> {
     institution: row.institution,
     summary: row.summary,
     category: row.category as Opportunity["category"],
-    deadline: row.deadline?.toISOString().split("T")[0] ?? null,
-    datePosted: row.datePosted?.toISOString().split("T")[0] ?? null,
+    deadline: toIsoDate(row.deadline),
+    datePosted: toIsoDate(row.datePosted),
     applicationUrl: row.applicationUrl ?? "",
     contactEmail: row.contactEmail ?? undefined,
     contactPhone: row.contactPhone ?? undefined,

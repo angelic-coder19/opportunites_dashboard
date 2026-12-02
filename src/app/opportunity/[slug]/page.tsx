@@ -8,14 +8,17 @@ import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeft, MapPin, Calendar, Mail, Phone, ExternalLink } from "lucide-react";
 import { findOpportunityBySlugOrId } from "@/lib/opportunity-lookup";
+import Image from "next/image";
 import {
   appBaseUrl,
+  opportunityApplyPath,
   opportunityPublicPath,
   opportunityPublicSlug,
   opportunityPublicUrl,
 } from "@/lib/opportunity-url";
 import { buildShareDescription, buildSharePayload } from "@/lib/share";
 import { formatDate, isActive } from "@/lib/utils";
+import { toIsoDate } from "@/lib/dates";
 import ShareButton from "@/components/ShareButton";
 import CountdownBadge from "@/components/CountdownBadge";
 
@@ -36,7 +39,9 @@ export async function generateMetadata({
 
   const description = buildShareDescription(opp);
   const url = opportunityPublicUrl(opp.id, opp.title);
-  const image = `${appBaseUrl()}/images/uapb-campus.webp`;
+  const image = opp.imageUrl
+    ? new URL(opp.imageUrl, appBaseUrl()).toString()
+    : `${appBaseUrl()}/images/uapb-campus.webp`;
 
   return {
     title: `${opp.title} | UAPB RIED Opportunities`,
@@ -46,7 +51,9 @@ export async function generateMetadata({
       description,
       url,
       siteName: "UAPB RIED Opportunities Dashboard",
-      images: [{ url: image, width: 1200, height: 630, alt: opp.title }],
+      images: opp.imageUrl
+        ? [{ url: image, alt: `${opp.title} flyer` }]
+        : [{ url: image, width: 1200, height: 630, alt: opp.title }],
       type: "article",
     },
     twitter: {
@@ -75,9 +82,9 @@ export default async function OpportunityPage({
     redirect(opportunityPublicPath(opp.id, opp.title));
   }
 
-  const deadline = opp.deadline?.toISOString().split("T")[0] ?? null;
-  if (!isActive(deadline)) notFound();
-  const datePosted = opp.datePosted?.toISOString().split("T")[0] ?? null;
+  const deadline = toIsoDate(opp.deadline);
+  if (opp.status !== "active" || !isActive(deadline)) notFound();
+  const datePosted = toIsoDate(opp.datePosted);
   const share = buildSharePayload(opp);
   const isOffCampus = opp.category === "Off-campus summer research program";
 
@@ -163,6 +170,35 @@ export default async function OpportunityPage({
             </div>
           )}
 
+          {/* Flyer */}
+          {opp.imageUrl && (
+            <figure className="border-t border-gray-100 pt-4">
+              <h2 className="font-heading mb-3 text-xs uppercase tracking-widest text-gray-400">
+                Flyer
+              </h2>
+              <a
+                href={opp.imageUrl}
+                target="_blank"
+                rel="noopener"
+                className="block overflow-hidden rounded-xl border border-gray-200 hover:border-[#efa522] transition-colors"
+              >
+                <Image
+                  src={opp.imageUrl}
+                  alt={`${opp.title} flyer`}
+                  width={1035}
+                  height={1600}
+                  sizes="(max-width: 768px) 100vw, 720px"
+                  // External flyer hosts aren't in images.remotePatterns.
+                  unoptimized={/^https?:\/\//i.test(opp.imageUrl)}
+                  className="h-auto w-full"
+                />
+              </a>
+              <figcaption className="font-body mt-2 text-xs text-gray-500">
+                Tap the flyer to open it full size — feel free to download and share it.
+              </figcaption>
+            </figure>
+          )}
+
           {/* Tags */}
           {opp.tags.length > 0 && (
             <div className="flex flex-wrap gap-2">
@@ -205,9 +241,9 @@ export default async function OpportunityPage({
           <div className="border-t border-gray-100 pt-4 flex flex-col sm:flex-row gap-3">
             {opp.applicationUrl && (
               <a
-                href={opp.applicationUrl}
+                href={opportunityApplyPath(opp.id)}
                 target="_blank"
-                rel="noopener noreferrer"
+                rel="noopener"
                 className="font-heading flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#efa522] px-6 py-3 text-sm font-bold tracking-wide text-black hover:bg-[#d4901e] transition-colors focus:outline-none focus:ring-2 focus:ring-[#efa522] focus:ring-offset-2"
               >
                 Apply Now

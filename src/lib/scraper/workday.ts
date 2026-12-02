@@ -1,34 +1,54 @@
 // src/lib/scraper/workday.ts
-// Syncs the Workday Talent Marketplace (wd5.myworkday.com/uasys) into the DB.
+// Syncs UAPB jobs from the UA System Workday Talent Marketplace into the DB.
 //
-// Connection options (Admin → Scrapers):
-// 1. Browser bridge (recommended) — run a script on wd5.myworkday.com while logged in
-// 2. Paste cURL — copy searchJobs as cURL from DevTools (includes all headers)
-// 3. Token only — often fails server-side; Workday may require browser context
+// Two ways in (Admin → Scrapers):
+//  1. Browser bridge (recommended) — a one-paste console script on Jobs Hub
+//     fetches every page with the admin's own logged-in session and uploads
+//     it in chunks to /api/workday/bridge. If Workday's CSP blocks the upload,
+//     the script downloads a JSON file the admin uploads instead.
+//  2. Server session — a pasted "Copy as cURL" (or bare token) lets the daily
+//     cron fetch directly. Workday sessions expire, so this is best-effort.
+//
+// Both paths feed the same import pipeline: map → upsert → reconcile. After a
+// *complete* snapshot, Workday rows that were not seen are deleted, so filled
+// or withdrawn postings disappear from the dashboard instead of going stale.
 
-import * as cheerio from "cheerio";
 import crypto from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import { getSource, startRun, finishRun, insertOpportunity } from "./index";
+import { getSource, startRun, finishRun, insertOpportunity, type InsertResult } from "./index";
 import {
-  extractDeadlineFromRecord,
-  extractDeadlineFromText,
-} from "./date-utils";
+  WORKDAY_BASE_URL,
+  WORKDAY_JOBS_HUB_URL,
+  WORKDAY_SEARCH_PATH,
+  extractWorkdayJobs,
+  isUapbJob,
+  mapWorkdayJob,
+  normalizeWorkdayJob,
+  type WorkdayJob,
+  type WorkdaySearchResponse,
+} from "./workday-mapping";
 
-const BASE_URL = "https://wd5.myworkday.com";
-const TENANT = "uasys";
-const SEARCH_URL = `${BASE_URL}/${TENANT}/internalapi/ccx/internalapi/talentMarketplace/v1/${TENANT}/searchJobs`;
-const JOBS_HUB_REFERER = `${BASE_URL}/${TENANT}/d/task/2998$42366.htmld`;
+export { normalizeWorkdayJob, type WorkdayJob } from "./workday-mapping";
+
+const SOURCE_KEY = "workday";
+const DB_SOURCE = "scrape_workday";
+const SEARCH_URL = `${WORKDAY_BASE_URL}${WORKDAY_SEARCH_PATH}`;
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const PAGE_LIMIT = 50;
-const MAX_PAGES = 20;
-const BRIDGE_CODE_TTL_MS = 10 * 60 * 1000;
+const MAX_PAGES = 40; // 2,000 postings — far above the UA System's open roles
+const REQUEST_TIMEOUT_MS = 20_000;
+const VALIDATE_TIMEOUT_MS = 8_000;
+const MAX_ATTEMPTS = 3;
+const BRIDGE_CODE_TTL_MS = 30 * 60 * 1000;
+const IMPORT_TTL_MS = 30 * 60 * 1000;
+export const MAX_JOBS_PER_CHUNK = 200;
 
 const KEY_SESSION = "workday_session";
 const KEY_TOKEN_LEGACY = "workday_token";
 const KEY_CONNECTED_VIA = "workday_connected_via";
 const KEY_BRIDGE_CODE = "workday_bridge_code";
+const KEY_IMPORT = "workday_import";
 
 export type WorkdayConnectMode = "curl" | "token" | "bridge";
 
@@ -41,24 +61,24 @@ export interface WorkdaySession {
   headers?: Record<string, string>;
 }
 
-const UAPB_SIGNALS = [
-  "pine bluff",
-  "uapb",
-  "university of arkansas at pine bluff",
-  "ua pine bluff",
-];
+export class WorkdayAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkdayAuthError";
+  }
+}
 
-const RESEARCH_TITLE_SIGNALS = [
-  "research",
-  "reu",
-  "lab assistant",
-  "laboratory",
-  "graduate assistant",
-  "postdoc",
-  "scholar",
-  "fellowship",
-  "stem",
-];
+export class WorkdayImportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkdayImportError";
+  }
+}
+
+const EXPIRED_SESSION_MSG =
+  "Workday session expired. Reconnect with the browser script or paste a fresh cURL (searchJobs → Copy as cURL).";
+
+// ─── Settings storage ─────────────────────────────────────────────────────────
 
 async function getSetting(key: string): Promise<string | null> {
   const row = await prisma.appSetting.findUnique({ where: { key } });
@@ -77,26 +97,29 @@ async function deleteSettings(keys: string[]): Promise<void> {
   await prisma.appSetting.deleteMany({ where: { key: { in: keys } } });
 }
 
+async function getJsonSetting<T>(key: string): Promise<T | null> {
+  const raw = await getSetting(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+// ─── Connection state ─────────────────────────────────────────────────────────
+
 export async function getWorkdayConnectMode(): Promise<WorkdayConnectMode | null> {
   const mode = await getSetting(KEY_CONNECTED_VIA);
-  if (mode === "curl" || mode === "token" || mode === "bridge") return mode;
-  return null;
+  return mode === "curl" || mode === "token" || mode === "bridge" ? mode : null;
 }
 
 export async function getWorkdaySession(): Promise<WorkdaySession | null> {
-  const raw = await getSetting(KEY_SESSION);
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as WorkdaySession;
-      if (parsed.token?.trim()) return { ...parsed, token: parsed.token.trim() };
-    } catch {
-      // fall through to legacy token
-    }
-  }
+  const parsed = await getJsonSetting<WorkdaySession>(KEY_SESSION);
+  if (parsed?.token?.trim()) return { ...parsed, token: parsed.token.trim() };
 
   const legacy = (await getSetting(KEY_TOKEN_LEGACY))?.trim();
-  if (legacy) return { token: legacy };
-  return null;
+  return legacy ? { token: legacy } : null;
 }
 
 export async function getWorkdayToken(): Promise<string | null> {
@@ -116,541 +139,473 @@ export async function setWorkdayToken(token: string): Promise<void> {
   await setWorkdaySession({ token: token.trim() }, "token");
 }
 
+/** Bridge imports work without a server session; keep any cURL session that exists. */
 export async function markWorkdayBridgeConnected(): Promise<void> {
-  await setSetting(KEY_CONNECTED_VIA, "bridge");
-  await deleteSettings([KEY_SESSION, KEY_TOKEN_LEGACY]);
+  const hasServerSession = !!(await getWorkdaySession());
+  if (!hasServerSession) await setSetting(KEY_CONNECTED_VIA, "bridge");
 }
 
 export async function clearWorkdayToken(): Promise<void> {
-  await deleteSettings([KEY_SESSION, KEY_TOKEN_LEGACY, KEY_CONNECTED_VIA, KEY_BRIDGE_CODE]);
+  await deleteSettings([
+    KEY_SESSION,
+    KEY_TOKEN_LEGACY,
+    KEY_CONNECTED_VIA,
+    KEY_BRIDGE_CODE,
+    KEY_IMPORT,
+  ]);
 }
 
 export async function isWorkdayConnected(): Promise<boolean> {
-  const mode = await getWorkdayConnectMode();
-  if (mode === "bridge") return true;
-  return !!(await getWorkdaySession());
+  return (await getWorkdayConnectMode()) === "bridge" || !!(await getWorkdaySession());
 }
+
+// ─── Bridge codes ─────────────────────────────────────────────────────────────
+// A bridge code authorizes one browser import (any number of chunks) until it
+// expires or the final chunk arrives. Only one code is valid at a time.
 
 interface BridgeCodeRecord {
   code: string;
   expiresAt: number;
+  importId?: string;
 }
 
 export async function createWorkdayBridgeCode(): Promise<{ code: string; expiresAt: string }> {
   const code = crypto.randomBytes(24).toString("hex");
   const expiresAt = Date.now() + BRIDGE_CODE_TTL_MS;
-  const record: BridgeCodeRecord = { code, expiresAt };
-  await setSetting(KEY_BRIDGE_CODE, JSON.stringify(record));
+  await setSetting(KEY_BRIDGE_CODE, JSON.stringify({ code, expiresAt } satisfies BridgeCodeRecord));
   return { code, expiresAt: new Date(expiresAt).toISOString() };
 }
 
-export async function consumeWorkdayBridgeCode(provided: string): Promise<boolean> {
-  const raw = await getSetting(KEY_BRIDGE_CODE);
-  if (!raw) return false;
+function codesMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
-  let record: BridgeCodeRecord;
-  try {
-    record = JSON.parse(raw) as BridgeCodeRecord;
-  } catch {
-    return false;
-  }
-
+/** Returns the live bridge record for this code, or null if invalid/expired. */
+export async function verifyWorkdayBridgeCode(provided: string): Promise<BridgeCodeRecord | null> {
+  const record = await getJsonSetting<BridgeCodeRecord>(KEY_BRIDGE_CODE);
+  if (!record || !provided) return null;
   if (Date.now() > record.expiresAt) {
     await deleteSettings([KEY_BRIDGE_CODE]);
-    return false;
+    return null;
   }
-
-  const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(record.code, "utf8");
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
-
-  await deleteSettings([KEY_BRIDGE_CODE]);
-  return true;
+  return codesMatch(provided, record.code) ? record : null;
 }
+
+async function attachImportToBridgeCode(record: BridgeCodeRecord, importId: string) {
+  await setSetting(KEY_BRIDGE_CODE, JSON.stringify({ ...record, importId }));
+}
+
+async function revokeBridgeCode() {
+  await deleteSettings([KEY_BRIDGE_CODE]);
+}
+
+// ─── HTTP (server session) ────────────────────────────────────────────────────
 
 function buildFetchHeaders(session: WorkdaySession): Record<string, string> {
   const fromCurl = session.headers ?? {};
   const headers: Record<string, string> = {
-    Accept: fromCurl.accept ?? "*/*",
+    Accept: fromCurl.accept ?? "application/json, */*",
     "Content-Type": fromCurl["content-type"] ?? "application/json",
     "session-secure-token": session.token,
-    Referer: session.referer ?? fromCurl.referer ?? JOBS_HUB_REFERER,
-    Origin: fromCurl.origin ?? BASE_URL,
+    Referer: session.referer ?? fromCurl.referer ?? WORKDAY_JOBS_HUB_URL,
+    Origin: fromCurl.origin ?? WORKDAY_BASE_URL,
     "User-Agent": session.userAgent ?? fromCurl["user-agent"] ?? DEFAULT_UA,
   };
 
-  if (session.workdayClient ?? fromCurl["x-workday-client"]) {
-    headers["x-workday-client"] = session.workdayClient ?? fromCurl["x-workday-client"]!;
-  }
+  const client = session.workdayClient ?? fromCurl["x-workday-client"];
+  if (client) headers["x-workday-client"] = client;
 
+  const skip = new Set(["cookie", "host", "content-length", "accept-encoding", "connection"]);
+  const present = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
   for (const [key, value] of Object.entries(fromCurl)) {
-    if (key === "cookie" || key === "host" || key.startsWith(":")) continue;
-    if (headers[key] === undefined) headers[key] = value;
+    if (skip.has(key) || key.startsWith(":") || present.has(key)) continue;
+    headers[key] = value;
   }
 
   if (session.cookie) headers.Cookie = session.cookie;
-
   return headers;
 }
 
-interface WorkdayLocation {
-  city?: string;
-  state?: string;
-  name?: string;
-  descriptor?: string;
-}
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-interface WorkdayOrg {
-  name?: string;
-  descriptor?: string;
-}
-
-export interface WorkdayJob {
-  id?: string;
-  jobRequisitionId?: string;
-  referenceID?: string;
-  title?: string;
-  jobTitle?: string;
-  postedDate?: string;
-  postDate?: string;
-  closingDate?: string;
-  applicationDeadline?: string;
-  primaryLocation?: WorkdayLocation;
-  jobPrimaryLocation?: WorkdayLocation;
-  jobAdditionalLocations?: WorkdayLocation[];
-  businessSite?: { name?: string };
-  workerSubType?: { descriptor?: string };
-  supervisoryOrganization?: WorkdayOrg;
-  organization?: WorkdayOrg;
-  jobDescriptionFormatted?: string;
-  jobDescription?: string;
-  internalJobPosting?: { jobPostingUrl?: string };
-  jobPosting?: { instanceId?: string };
-  externalJobPostingUrl?: string;
-  applyUrl?: string;
-  jobType?: { name?: string; descriptor?: string };
-  employmentType?: { descriptor?: string };
-  jobTimeType?: { descriptor?: string };
-  category?: { name?: string };
-  categories?: Array<{ name?: string }>;
-  jobFamilies?: Array<{ descriptor?: string; name?: string }>;
-}
-
-interface WorkdaySearchResponse {
-  total?: number;
-  data?: unknown[];
-  jobs?: WorkdayJob[];
-  jobPostings?: WorkdayJob[];
-  results?: WorkdayJob[];
-}
-
-// ─── Scrape source bootstrap ──────────────────────────────────────────────────
-// Handled centrally in getSource() via scrape-sources.ts
-
-class AuthError extends Error {
-  constructor(msg: string) {
-    super(msg);
-    this.name = "AuthError";
+/** fetch with a timeout and retries on network errors, 429 and 5xx. */
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  attempts = MAX_ATTEMPTS
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable || attempt === attempts) return res;
+      lastError = new Error(`Workday returned HTTP ${res.status}`);
+    } catch (err) {
+      lastError = err;
+      if (attempt === attempts) break;
+    }
+    await sleep(500 * 2 ** (attempt - 1));
   }
+  const reason = lastError instanceof Error ? lastError.message : String(lastError);
+  throw new Error(`Workday request failed after ${attempts} attempts: ${reason}`);
 }
-
-const EXPIRED_TOKEN_MSG =
-  "Workday session expired. Use Browser connect or paste a fresh cURL from DevTools (searchJobs → Copy as cURL).";
 
 async function readWorkdayJson<T>(res: Response): Promise<T> {
   const contentType = res.headers.get("content-type") ?? "";
   const text = await res.text();
 
   if (contentType.includes("text/html") || text.trimStart().startsWith("<")) {
-    if (text.includes("login.htmld") || text.includes("redirectUrl")) {
-      throw new AuthError(EXPIRED_TOKEN_MSG);
-    }
-    throw new AuthError(
-      "Workday returned HTML instead of JSON — try Browser connect or paste a full cURL."
-    );
+    throw new WorkdayAuthError(EXPIRED_SESSION_MSG);
   }
-
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new AuthError("Workday returned an unexpected response — try a fresh cURL or Browser connect.");
+    throw new WorkdayAuthError(
+      "Workday returned an unexpected response — reconnect with the browser script or a fresh cURL."
+    );
   }
-}
-
-export function normalizeWorkdayJob(raw: unknown): WorkdayJob | null {
-  if (!raw || typeof raw !== "object") return null;
-  const item = raw as Record<string, unknown>;
-  const job = (item.jobPostingAnchor ?? item) as WorkdayJob;
-  if (!job || typeof job !== "object") return null;
-
-  const primary = job.jobPrimaryLocation ?? job.primaryLocation;
-  return {
-    ...job,
-    title: job.jobTitle ?? job.title,
-    jobTitle: job.jobTitle ?? job.title,
-    primaryLocation: primary,
-    jobPrimaryLocation: primary,
-    postedDate: job.postDate ?? job.postedDate,
-  };
-}
-
-function extractJobs(body: WorkdaySearchResponse): WorkdayJob[] {
-  const rawItems = body.data ?? body.jobs ?? body.jobPostings ?? body.results ?? [];
-  return rawItems
-    .map((item) => normalizeWorkdayJob(item))
-    .filter((job): job is WorkdayJob => job !== null);
 }
 
 async function fetchJobPage(
   session: WorkdaySession,
-  offset: number
-): Promise<{ jobs: WorkdayJob[]; total: number }> {
-  const url = `${SEARCH_URL}?offset=${offset}&limit=${PAGE_LIMIT}`;
-  const res = await fetch(url, {
-    headers: buildFetchHeaders(session),
-    next: { revalidate: 0 },
-  });
-
-  if (res.status === 401 || res.status === 403) {
-    throw new AuthError(EXPIRED_TOKEN_MSG);
-  }
-  if (!res.ok) {
-    throw new Error(`Workday API returned ${res.status}`);
-  }
+  offset: number,
+  limit = PAGE_LIMIT,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<{ jobs: WorkdayJob[]; total: number | null }> {
+  const res = await fetchWithRetry(
+    `${SEARCH_URL}?offset=${offset}&limit=${limit}`,
+    { headers: buildFetchHeaders(session) },
+    timeoutMs
+  );
+  if (res.status === 401 || res.status === 403) throw new WorkdayAuthError(EXPIRED_SESSION_MSG);
+  if (!res.ok) throw new Error(`Workday API returned HTTP ${res.status}`);
 
   const body = await readWorkdayJson<WorkdaySearchResponse>(res);
-  const jobs = extractJobs(body);
-  const total = body.total ?? jobs.length;
-  return { jobs, total };
+  return { jobs: extractWorkdayJobs(body), total: typeof body.total === "number" ? body.total : null };
 }
 
-function isUapbJob(job: WorkdayJob): boolean {
-  const locations = [
-    job.primaryLocation?.city ?? "",
-    job.primaryLocation?.state ?? "",
-    job.primaryLocation?.name ?? "",
-    job.primaryLocation?.descriptor ?? "",
-    job.jobPrimaryLocation?.descriptor ?? "",
-    job.jobPrimaryLocation?.name ?? "",
-    ...(job.jobAdditionalLocations ?? []).flatMap((loc) => [
-      loc.descriptor ?? "",
-      loc.name ?? "",
-      loc.city ?? "",
-    ]),
-  ];
+/** Checks the given (or stored) server session with a 1-row request. Never throws. */
+export async function validateWorkdaySession(
+  sessionInput?: WorkdaySession | string | null
+): Promise<{ valid: boolean; reason?: string }> {
+  const session =
+    typeof sessionInput === "string"
+      ? { token: sessionInput.trim() }
+      : sessionInput ?? (await getWorkdaySession());
 
-  const haystack = [
-    ...locations,
-    job.workerSubType?.descriptor ?? "",
-    job.businessSite?.name ?? "",
-    job.referenceID ?? "",
-    ...(job.supervisoryOrganization?.name ? [job.supervisoryOrganization.name] : []),
-    ...(job.organization?.name ? [job.organization.name] : []),
-    ...(job.jobFamilies ?? []).map((f) => f.descriptor ?? f.name ?? ""),
-  ]
-    .join(" ")
-    .toLowerCase();
+  if (!session?.token?.trim()) return { valid: false, reason: "No Workday session stored." };
 
-  return UAPB_SIGNALS.some((s) => haystack.includes(s));
-}
-
-function inferCategory(title: string): "On-campus job" | "Off-campus summer research program" {
-  const lower = title.toLowerCase();
-  if (RESEARCH_TITLE_SIGNALS.some((s) => lower.includes(s))) {
-    return "Off-campus summer research program";
+  try {
+    await fetchJobPage(session, 0, 1, VALIDATE_TIMEOUT_MS);
+    return { valid: true };
+  } catch (err) {
+    return { valid: false, reason: err instanceof Error ? err.message : String(err) };
   }
-  return "On-campus job";
 }
 
-function htmlToText(html: string): string {
-  return cheerio
-    .load(`<div>${html}</div>`)("div")
-    .text()
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 800);
-}
+// ─── Import pipeline ──────────────────────────────────────────────────────────
 
-function extractWorkdayDeadline(job: WorkdayJob): string | null {
-  const fromRecord = extractDeadlineFromRecord(job as Record<string, unknown>);
-  if (fromRecord) return fromRecord;
-
-  const sources = [job.jobDescription ?? "", job.jobDescriptionFormatted ?? ""];
-  for (const source of sources) {
-    const fromText = extractDeadlineFromText(source);
-    if (fromText) return fromText;
-  }
-
-  return null;
-}
-
-function jobToOpportunity(job: WorkdayJob): {
-  sourceId: string;
-  title: string;
-  summary: string;
-  deadline: string | null;
-  applicationUrl: string;
-  tags: string[];
-  category: "On-campus job" | "Off-campus summer research program";
-} | null {
-  const title = (job.title ?? job.jobTitle ?? "").trim();
-  if (!title) return null;
-
-  const sourceId = job.referenceID ?? job.jobRequisitionId ?? job.id ?? "";
-  if (!sourceId) return null;
-
-  const rawHtml = job.jobDescriptionFormatted ?? job.jobDescription ?? "";
-  const summary = rawHtml ? htmlToText(rawHtml) : `${title} at UAPB.`;
-
-  const deadline = extractWorkdayDeadline(job);
-
-  const applicationUrl =
-    job.internalJobPosting?.jobPostingUrl ??
-    job.externalJobPostingUrl ??
-    job.applyUrl ??
-    `${BASE_URL}/${TENANT}/d/home.htmld`;
-
-  const tagSources: Array<string | undefined> = [
-    job.jobType?.name,
-    job.jobType?.descriptor,
-    job.employmentType?.descriptor,
-    job.jobTimeType?.descriptor,
-    job.workerSubType?.descriptor,
-    job.category?.name,
-    ...(job.categories ?? []).map((c) => c.name),
-    ...(job.jobFamilies ?? []).map((f) => f.descriptor ?? f.name),
-    "UAPB",
-    "Workday",
-  ];
-  const tags = tagSources
-    .filter((t): t is string => typeof t === "string" && t.length > 0)
-    .map((t) => t.trim())
-    .filter((t, i, arr) => arr.indexOf(t) === i)
-    .slice(0, 10);
-
-  return { sourceId, title, summary, deadline, applicationUrl, tags, category: inferCategory(title) };
-}
-
-async function persistWorkdayJob(
-  job: WorkdayJob
-): Promise<"added" | "updated" | "skipped"> {
-  const mapped = jobToOpportunity(job);
-  if (!mapped) return "skipped";
-
-  const result = await insertOpportunity(
-    {
-      title: mapped.title,
-      institution: "University of Arkansas at Pine Bluff",
-      summary: mapped.summary,
-      deadline: mapped.deadline,
-      applicationUrl: mapped.applicationUrl,
-      contactEmail: null,
-      citizenshipReq: null,
-      levels: null,
-      tags: mapped.tags,
-    },
-    "scrape_workday",
-    mapped.sourceId,
-    mapped.applicationUrl
-  );
-
-  if (result === "added" || result === "updated") {
-    const row = await prisma.opportunity.findUnique({
-      where: { source_sourceId: { source: "scrape_workday", sourceId: mapped.sourceId } },
-      select: { id: true, category: true },
-    });
-    if (row && row.category !== mapped.category) {
-      await prisma.opportunity.update({
-        where: { id: row.id },
-        data: { category: mapped.category },
-      });
-    }
-    return result;
-  }
-
-  return "skipped";
-}
-
-async function processWorkdayJobs(jobs: WorkdayJob[]): Promise<{
+export interface WorkdayTotals {
+  received: number;
+  seenUapb: number;
   added: number;
   updated: number;
   skipped: number;
   filtered: number;
-}> {
-  let added = 0;
-  let updated = 0;
-  let skipped = 0;
-  let filtered = 0;
+}
+
+const emptyTotals = (): WorkdayTotals => ({
+  received: 0,
+  seenUapb: 0,
+  added: 0,
+  updated: 0,
+  skipped: 0,
+  filtered: 0,
+});
+
+function addTotals(a: WorkdayTotals, b: WorkdayTotals): WorkdayTotals {
+  return {
+    received: a.received + b.received,
+    seenUapb: a.seenUapb + b.seenUapb,
+    added: a.added + b.added,
+    updated: a.updated + b.updated,
+    skipped: a.skipped + b.skipped,
+    filtered: a.filtered + b.filtered,
+  };
+}
+
+async function processWorkdayJobs(jobs: WorkdayJob[]): Promise<WorkdayTotals> {
+  const totals = emptyTotals();
+  totals.received = jobs.length;
 
   for (const job of jobs) {
     if (!isUapbJob(job)) {
-      filtered++;
+      totals.filtered++;
       continue;
     }
-    const result = await persistWorkdayJob(job);
-    if (result === "added") added++;
-    else if (result === "updated") updated++;
-    else skipped++;
-  }
-
-  return { added, updated, skipped, filtered };
-}
-
-export async function validateWorkdaySession(
-  sessionInput?: WorkdaySession | string | null
-): Promise<{ valid: boolean; reason?: string }> {
-  let session: WorkdaySession | null = null;
-  if (typeof sessionInput === "string") {
-    session = { token: sessionInput.trim() };
-  } else if (sessionInput) {
-    session = sessionInput;
-  } else {
-    session = await getWorkdaySession();
-  }
-
-  if (!session?.token?.trim()) {
-    return { valid: false, reason: "No Workday session stored." };
-  }
-
-  try {
-    const { total } = await fetchJobPage(session, 0);
-    if (typeof total !== "number") {
-      return { valid: false, reason: "Unexpected response format from Workday." };
+    const mapped = mapWorkdayJob(job);
+    if (!mapped) {
+      totals.skipped++;
+      continue;
     }
-    return { valid: true };
-  } catch (err) {
-    if (err instanceof AuthError) return { valid: false, reason: err.message };
-    return { valid: false, reason: String(err) };
+    totals.seenUapb++;
+    const result: InsertResult = await insertOpportunity(
+      mapped.opportunity,
+      DB_SOURCE,
+      mapped.sourceId,
+      mapped.opportunity.applicationUrl ?? undefined
+    );
+    totals[result]++;
   }
+  return totals;
 }
 
-export async function importWorkdayJobs(rawJobs: unknown[]): Promise<{
-  added: number;
-  skipped: number;
-  filtered: number;
-}> {
-  const jobs = rawJobs
-    .map((raw) => normalizeWorkdayJob(raw))
-    .filter((job): job is WorkdayJob => job !== null);
-
-  const source = await getSource("workday");
-  const run = await startRun(source.id);
-
-  try {
-    const result = await processWorkdayJobs(jobs);
-    await finishRun(
-      run.id,
-      "success",
-      {
-        found: result.added + result.skipped + result.filtered,
-        added: result.added,
-        skipped: result.skipped,
-      },
-      result.added > 0
+/**
+ * After a complete snapshot, delete Workday rows that were not seen in it.
+ * Guard: if the snapshot would remove more rows than it confirmed (e.g. the
+ * admin had a search filter applied), skip — the 45-day stale rule in
+ * maintenance will still catch real removals.
+ */
+async function reconcileWorkday(startedAt: Date, seenUapb: number): Promise<number> {
+  const notSeen = {
+    source: DB_SOURCE,
+    OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: startedAt } }],
+  };
+  const staleCount = await prisma.opportunity.count({ where: notSeen });
+  if (staleCount === 0) return 0;
+  if (seenUapb === 0 || (staleCount > seenUapb && staleCount > 10)) {
+    console.warn(
+      `[workday] Reconcile skipped: ${staleCount} unseen vs ${seenUapb} seen — snapshot looks partial.`
     );
-    return result;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    await finishRun(
-      run.id,
-      "failed",
-      { found: 0, added: 0, skipped: 0, error: message },
-      false
-    );
-    throw error;
+    return 0;
   }
+  const { count } = await prisma.opportunity.deleteMany({ where: notSeen });
+  if (count > 0) console.log(`[workday] Removed ${count} postings no longer on Workday`);
+  return count;
 }
 
-export async function runWorkdayScraper(): Promise<{
-  added: number;
-  skipped: number;
-  filtered: number;
-  authError: boolean;
-}> {
-  const mode = await getWorkdayConnectMode();
-  if (mode === "bridge") {
-    throw new Error(
-      "Workday is connected via browser only. Run the browser script on Jobs Hub to sync."
-    );
+async function completeRun(
+  runId: string,
+  startedAt: Date,
+  totals: WorkdayTotals,
+  complete: boolean
+): Promise<number> {
+  const removed = complete ? await reconcileWorkday(startedAt, totals.seenUapb) : 0;
+  await finishRun(
+    runId,
+    "success",
+    {
+      found: totals.received,
+      added: totals.added,
+      skipped: totals.skipped + totals.filtered,
+      error: complete ? undefined : "Partial snapshot — removed postings were not reconciled.",
+    },
+    totals.added + totals.updated + removed > 0
+  );
+  return removed;
+}
+
+// ─── Chunked import (browser bridge + JSON upload) ───────────────────────────
+
+interface ImportState {
+  id: string;
+  runId: string;
+  startedAt: number;
+  expiresAt: number;
+  totals: WorkdayTotals;
+}
+
+export interface WorkdayChunkResult {
+  importId: string;
+  finished: boolean;
+  totals: WorkdayTotals;
+  removed: number;
+  message: string;
+}
+
+async function beginImport(): Promise<ImportState> {
+  const source = await getSource(SOURCE_KEY);
+  const run = await startRun(source.id); // throws ConcurrentRunError if busy
+  const state: ImportState = {
+    id: crypto.randomUUID(),
+    runId: run.id,
+    startedAt: run.startedAt.getTime(),
+    expiresAt: Date.now() + IMPORT_TTL_MS,
+    totals: emptyTotals(),
+  };
+  await setSetting(KEY_IMPORT, JSON.stringify(state));
+  return state;
+}
+
+async function loadImport(importId: string): Promise<ImportState> {
+  const state = await getJsonSetting<ImportState>(KEY_IMPORT);
+  if (!state || state.id !== importId) {
+    throw new WorkdayImportError("This import is no longer active. Start a new sync.");
+  }
+  if (Date.now() > state.expiresAt) {
+    await deleteSettings([KEY_IMPORT]);
+    throw new WorkdayImportError("This import expired. Start a new sync.");
+  }
+  return state;
+}
+
+function summarize(totals: WorkdayTotals, removed: number): string {
+  return (
+    `Imported ${totals.seenUapb} UAPB postings from ${totals.received} Workday jobs: ` +
+    `${totals.added} new, ${totals.updated} updated, ${removed} removed (no longer listed).`
+  );
+}
+
+/**
+ * Ingests one chunk of raw Workday jobs. The first chunk (no importId) opens
+ * an import and a scrape run; `final` closes them, reconciling removed
+ * postings when the uploader confirms the snapshot was `complete`.
+ */
+export async function ingestWorkdayChunk(input: {
+  importId?: string | null;
+  jobs: unknown[];
+  final: boolean;
+  complete: boolean;
+}): Promise<WorkdayChunkResult> {
+  if (input.jobs.length > MAX_JOBS_PER_CHUNK) {
+    throw new WorkdayImportError(`Send at most ${MAX_JOBS_PER_CHUNK} jobs per request.`);
   }
 
-  const session = await getWorkdaySession();
-  if (!session?.token) {
-    throw new Error("No Workday session found. Connect via Admin → Scrapers.");
-  }
-
-  const source = await getSource("workday");
-  const run = await startRun(source.id);
-
-  let totalAdded = 0;
-  let totalSkipped = 0;
-  let totalFiltered = 0;
+  const state = input.importId ? await loadImport(input.importId) : await beginImport();
 
   try {
-    let offset = 0;
-    let totalJobs = Infinity;
-    let pages = 0;
+    const jobs = input.jobs
+      .map((raw) => normalizeWorkdayJob(raw))
+      .filter((job): job is WorkdayJob => job !== null);
+    state.totals = addTotals(state.totals, await processWorkdayJobs(jobs));
+    state.expiresAt = Date.now() + IMPORT_TTL_MS;
 
-    while (offset < totalJobs && pages < MAX_PAGES) {
-      let jobs: WorkdayJob[];
-      try {
-        const page = await fetchJobPage(session, offset);
-        jobs = page.jobs;
-        totalJobs = page.total;
-      } catch (err) {
-        if (err instanceof AuthError) {
-          await finishRun(
-            run.id,
-            "failed",
-            { found: 0, added: totalAdded, skipped: totalSkipped, error: err.message },
-            false
-          );
-          return {
-            added: totalAdded,
-            skipped: totalSkipped,
-            filtered: totalFiltered,
-            authError: true,
-          };
-        }
-        throw err;
-      }
-
-      if (jobs.length === 0) break;
-
-      const batch = await processWorkdayJobs(jobs);
-      totalAdded += batch.added;
-      totalSkipped += batch.skipped;
-      totalFiltered += batch.filtered;
-
-      offset += jobs.length;
-      pages++;
+    if (!input.final) {
+      await setSetting(KEY_IMPORT, JSON.stringify(state));
+      return {
+        importId: state.id,
+        finished: false,
+        totals: state.totals,
+        removed: 0,
+        message: `Received ${state.totals.received} jobs so far…`,
+      };
     }
 
-    await finishRun(
-      run.id,
-      "success",
-      {
-        found: totalAdded + totalSkipped + totalFiltered,
-        added: totalAdded,
-        skipped: totalSkipped,
-      },
-      totalAdded > 0
-    );
-
+    const removed = await completeRun(state.runId, new Date(state.startedAt), state.totals, input.complete);
+    await deleteSettings([KEY_IMPORT]);
+    await markWorkdayBridgeConnected();
     return {
-      added: totalAdded,
-      skipped: totalSkipped,
-      filtered: totalFiltered,
-      authError: false,
+      importId: state.id,
+      finished: true,
+      totals: state.totals,
+      removed,
+      message: summarize(state.totals, removed),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await finishRun(
+      state.runId,
+      "failed",
+      { found: state.totals.received, added: state.totals.added, skipped: state.totals.skipped, error: message },
+      state.totals.added > 0
+    );
+    await deleteSettings([KEY_IMPORT]);
+    throw error;
+  }
+}
+
+/** Bridge entry point: authorizes by one-time code and pins the import to it. */
+export async function ingestWorkdayBridgeChunk(
+  code: string,
+  input: { jobs: unknown[]; final: boolean; complete: boolean }
+): Promise<WorkdayChunkResult> {
+  const record = await verifyWorkdayBridgeCode(code);
+  if (!record) {
+    throw new WorkdayAuthError(
+      "Invalid or expired sync code. Generate a new script in Admin → Scrapers."
+    );
+  }
+
+  const result = await ingestWorkdayChunk({ importId: record.importId ?? null, ...input });
+  if (result.finished) {
+    await revokeBridgeCode();
+  } else if (!record.importId) {
+    await attachImportToBridgeCode(record, result.importId);
+  }
+  return result;
+}
+
+// ─── Server-side sync (cron + "Sync now") ────────────────────────────────────
+
+export type WorkdaySyncStatus = "success" | "auth_error" | "not_connected" | "bridge_only";
+
+export interface WorkdaySyncResult extends WorkdayTotals {
+  status: WorkdaySyncStatus;
+  removed: number;
+  complete: boolean;
+  message: string;
+}
+
+export async function runWorkdayScraper(): Promise<WorkdaySyncResult> {
+  const base = { ...emptyTotals(), removed: 0, complete: false };
+
+  const session = await getWorkdaySession();
+  if (!session?.token) {
+    const mode = await getWorkdayConnectMode();
+    return mode === "bridge"
+      ? {
+          ...base,
+          status: "bridge_only",
+          message: "Workday syncs from the browser script — run it from Admin → Scrapers.",
+        }
+      : { ...base, status: "not_connected", message: "Workday is not connected." };
+  }
+
+  const source = await getSource(SOURCE_KEY);
+  const run = await startRun(source.id); // throws ConcurrentRunError if busy
+  let totals = emptyTotals();
+
+  try {
+    let offset = 0;
+    let total: number | null = null;
+    let complete = false;
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const result = await fetchJobPage(session, offset);
+      total = result.total ?? total;
+      if (result.jobs.length === 0) {
+        complete = true;
+        break;
+      }
+      totals = addTotals(totals, await processWorkdayJobs(result.jobs));
+      offset += result.jobs.length;
+      if (total !== null && offset >= total) {
+        complete = true;
+        break;
+      }
+    }
+
+    const removed = await completeRun(run.id, run.startedAt, totals, complete);
+    return { ...totals, status: "success", removed, complete, message: summarize(totals, removed) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await finishRun(
       run.id,
       "failed",
-      { found: 0, added: totalAdded, skipped: totalSkipped, error: message },
-      false
+      { found: totals.received, added: totals.added, skipped: totals.skipped, error: message },
+      totals.added > 0
     );
+    if (error instanceof WorkdayAuthError) {
+      return { ...totals, status: "auth_error", removed: 0, complete: false, message };
+    }
     throw error;
   }
 }

@@ -37,24 +37,58 @@ src/
 
 ```bash
 npm install
+npm run db:start                 # local Postgres (Docker)
+npx prisma migrate deploy        # apply migrations
 npm run dev
+```
+
+Checks:
+
+```bash
+npm run typecheck
+npm test                         # unit tests (node:test via tsx, no DB needed)
 ```
 
 Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-## Colour Scheme
+#### Adding Opportunities
 
-| Token | Value | Usage |
-|---|---|---|
-| Gold | `#efa522` | Accent bars, buttons, active states, highlights |
-| Black | `#0a0a0a` | Navbar, footer, text |
-| White | `#ffffff` | Page background, card backgrounds |
+Use the admin console at `/admin` (Opportunities → New). Optional fields include a
+**flyer image URL** (full URL or a path under `public/`, e.g.
+`/images/opportunities/mhi-summer-2027.jpg`), shown on the opportunity page.
+The admin API refuses duplicates (same title + institution, or same apply link).
 
-## Adding Real Opportunities
+## Data lifecycle (no stale listings)
 
-Edit `src/data/opportunities.json` and add entries following the `Opportunity` interface in `src/types/index.ts`. Each entry requires:
+`src/lib/purge-opportunities.ts` runs daily via `/api/cron/purge-expired` and, at most
+hourly, on public page renders (so it still runs if the cron is not configured):
 
-- `id` — unique UUID string
+- **Expired** — deadline before today on the campus calendar (America/Chicago) → deleted.
+- **Stale** — scraped rows with no deadline, not seen by their source for 45 days
+  *and* the source has had a successful run since → deleted. A disconnected scraper
+  never wipes its listings.
+- **Duplicates** — same normalized title + institution across sources → best row kept
+  (curated > featured > has link/deadline). Scrapers also skip duplicates on insert,
+  including the same apply URL spelled differently.
+- **Workday** — after each complete sync, postings no longer on Workday are removed.
+
+## Workday sync
+
+Admin → Scrapers → Workday → **Generate sync script**, paste it in the DevTools
+console on Workday Jobs Hub. It captures Workday's own request (fetch or XHR),
+fetches every page with retries, and uploads in chunks. If Workday blocks the upload,
+it downloads a JSON file to import with **Upload file**. Pasting a searchJobs cURL
+additionally enables the daily server sync while that session lasts.
+
+## Analytics
+
+`/admin/analytics` shows visitors, page views, apply clicks, unique applicants,
+per-opportunity performance, referrers and devices, with CSV export. Every Apply
+button links to `/apply/:id`, which records the click and redirects. Tracking is
+anonymous: a random first-party visitor id, no IPs, names or emails; bots are
+filtered; events are kept 400 days.
+
+que UUID string
 - `title`, `institution`, `summary`
 - `applicationUrl`, `datePosted`, `deadline` (YYYY-MM-DD)
 - `category` — `"Off-campus summer research program"` or `"On-campus job"`

@@ -26,6 +26,17 @@ const optionalUrl = z
   .optional()
   .transform((v) => (v === undefined || v === null || v === "" ? null : v));
 
+/** Absolute http(s) URL or a site-relative path such as /images/x.jpg. */
+const optionalImageUrl = z
+  .union([
+    z.string().url().refine((v) => /^https?:\/\//i.test(v), "Must be an http(s) URL"),
+    z.string().regex(/^\/[^\s]*$/, "Use a full URL or a path starting with /"),
+    z.literal(""),
+  ])
+  .nullable()
+  .optional()
+  .transform((v) => (v === undefined || v === null || v === "" ? null : v));
+
 const optionalEmail = z
   .union([z.string().email(), z.literal("")])
   .nullable()
@@ -53,6 +64,7 @@ export const OpportunityWriteSchema = z.object({
   deadline: optionalDate,
   datePosted: optionalDate,
   applicationUrl: optionalUrl,
+  imageUrl: optionalImageUrl,
   contactEmail: optionalEmail,
   contactPhone: optionalString(40),
   tags: z.array(z.string().min(1).max(60)).max(20).default([]),

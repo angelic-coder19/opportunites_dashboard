@@ -15,6 +15,8 @@ import {
   OpportunityPatchSchema,
   OpportunityWriteSchema,
 } from "@/lib/validation/opportunity";
+import { checkAdminDuplicate } from "@/lib/opportunity-duplicates";
+import { opportunityDedupeKey } from "@/lib/dedupe";
 
 type Params = { params: { id: string } };
 
@@ -68,10 +70,17 @@ export async function PUT(req: NextRequest, { params }: Params) {
     );
   }
 
+  const { dedupeKey, conflict } = await checkAdminDuplicate({
+    ...parsed.data,
+    excludeId: params.id,
+  });
+  if (conflict) return conflict;
+
   try {
     const updated = await prisma.opportunity.update({
       where: { id: params.id },
-      data: parsed.data, // source/sourceId/id/createdAt not in the schema → safe
+      // source/sourceId/id/createdAt are not in the schema → cannot be written
+      data: { ...parsed.data, dedupeKey },
     });
     revalidatePath("/");
     revalidatePath("/admin");
@@ -103,10 +112,24 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     );
   }
 
+  // Keep the dedupe fingerprint in sync when title/institution change.
+  let dedupeKey: string | undefined;
+  if (parsed.data.title !== undefined || parsed.data.institution !== undefined) {
+    const current = await prisma.opportunity.findUnique({
+      where: { id: params.id },
+      select: { title: true, institution: true },
+    });
+    if (!current) return NextResponse.json({ error: "Not found" }, { status: 404 });
+    dedupeKey = opportunityDedupeKey(
+      parsed.data.title ?? current.title,
+      parsed.data.institution ?? current.institution
+    );
+  }
+
   try {
     const updated = await prisma.opportunity.update({
       where: { id: params.id },
-      data: parsed.data,
+      data: { ...parsed.data, ...(dedupeKey ? { dedupeKey } : {}) },
     });
     revalidatePath("/");
     revalidatePath("/admin");
